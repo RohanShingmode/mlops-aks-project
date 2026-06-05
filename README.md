@@ -128,10 +128,10 @@ can come from the base OS image (e.g. an outdated OpenSSL) not from our Python c
 ## Monitoring Architecture
 
 ```
-App (/metrics) ──→ Prometheus (scrapes every 15s) ──→ Grafana (dashboards)
-                                                   ──→ AlertManager (alerts)
+App (/metrics) --> Prometheus (scrapes every 15s) --> Grafana (dashboards)
+                                                  --> AlertManager (alerts)
 
-AKS Nodes ──→ Azure Monitor + Log Analytics ──→ Azure Portal dashboards
+AKS Nodes --> Azure Monitor + Log Analytics --> Azure Portal dashboards
 ```
 
 **Our app exposes these Prometheus metrics:**
@@ -164,28 +164,117 @@ annotations:
 
 ---
 
-## How to Run Locally
+## How to Run Locally (Windows + PowerShell)
 
-```bash
-# 1. Train the model
+### Step 1 — Setup virtual environment (one time only)
+```powershell
+# Install Python 3.11: https://www.python.org/downloads/release/python-3119/
+py -3.11 -m venv venv
+.\venv\Scripts\activate
+# You will see (venv) in prompt — always activate before working
+
+pip install --upgrade pip
 pip install -r requirements.txt
-python model/train.py
-
-# 2. Run the API
-uvicorn app.main:app --reload --port 8000
-
-# 3. Test it
-curl -X POST http://localhost:8000/predict \
-  -H "Content-Type: application/json" \
-  -d '{"sepal_length":5.1,"sepal_width":3.5,"petal_length":1.4,"petal_width":0.2}'
-
-# 4. Run tests
-pytest tests/ -v --cov=app
-
-# 5. Build Docker image
-docker build -t iris-api:local .
-docker run -p 8000:8000 iris-api:local
 ```
+
+### Step 2 — Train the model
+```powershell
+python model/train.py
+# Expected output:
+# Experiment with name 'iris-classifier' does not exist. Creating a new experiment.
+# Successfully registered model 'iris-classifier'.
+# Created version '1' of model 'iris-classifier'.
+# Training complete. Accuracy: 1.0000
+# Model saved to: model/iris_model.joblib
+# MLflow run ID: <some-id>
+```
+
+### Step 3 — View MLflow UI (experiment tracking dashboard)
+```powershell
+# Open a NEW terminal, activate venv, then run:
+mlflow ui
+# Open browser: http://localhost:5000
+# You will see:
+#   - iris-classifier experiment
+#   - Run with accuracy=1.0, n_estimators=100, max_depth=5
+#   - Registered model: iris-classifier version 1
+# This is what you demo as "ML experiment tracking" in the interview
+```
+
+### Step 4 — Run the API
+```powershell
+uvicorn app.main:app --reload
+# API running at: http://localhost:8000
+# Swagger docs:   http://localhost:8000/docs   <-- try all endpoints here
+# Health check:   http://localhost:8000/health
+# Readiness:      http://localhost:8000/ready
+# Metrics:        http://localhost:8000/metrics
+```
+
+### Step 5 — Test prediction (PowerShell)
+```powershell
+# Option A: Swagger UI at http://localhost:8000/docs -> POST /predict -> Try it out
+
+# Option B: PowerShell native
+$body = '{"sepal_length":5.1,"sepal_width":3.5,"petal_length":1.4,"petal_width":0.2}'
+Invoke-RestMethod -Uri http://localhost:8000/predict `
+  -Method POST -ContentType "application/json" -Body $body
+
+# Option C: curl (Windows 10+ built-in, use double quotes)
+curl -X POST http://localhost:8000/predict -H "Content-Type: application/json" -d "{\"sepal_length\":5.1,\"sepal_width\":3.5,\"petal_length\":1.4,\"petal_width\":0.2}"
+
+# Expected response:
+# {
+#   "predicted_class": "setosa",
+#   "confidence": 1.0,
+#   "class_probabilities": {"setosa": 1.0, "versicolor": 0.0, "virginica": 0.0}
+# }
+```
+
+### Step 6 — View Prometheus metrics
+```powershell
+# After making a prediction, open:
+# http://localhost:8000/metrics
+# You will see:
+#   predictions_total{class_name="setosa"} 1.0
+#   prediction_latency_seconds_sum 0.045
+#   http_requests_total{method="POST",endpoint="/predict",status="200"} 1.0
+# These are the metrics Prometheus scrapes in production
+```
+
+### Step 7 — Run tests with coverage
+```powershell
+pytest tests/ -v --cov=app --cov-report=term-missing
+# Expected: 7 passed
+# Coverage report shows exact lines tested
+# This coverage.xml is what SonarQube reads in the pipeline
+```
+
+### Step 8 — Build and run Docker image
+```powershell
+# Make sure Docker Desktop is running first
+docker build -t iris-api:local .
+# Multi-stage build: stage1=train model, stage2=runtime only (smaller image)
+
+docker run -p 8000:8000 iris-api:local
+
+# Verify it works inside container:
+curl http://localhost:8000/health
+# {"status":"ok"}
+```
+
+### What you verified locally (interview talking points)
+
+| What you did | What it proves in interview |
+|---|---|
+| `python model/train.py` | MLflow tracking: params, metrics, model registry |
+| `mlflow ui` | Experiment dashboard, model versioning (staging→production) |
+| `uvicorn app.main:app` | FastAPI serving ML model as REST API |
+| `/health` vs `/ready` | Liveness probe vs readiness probe difference |
+| `/metrics` endpoint | Prometheus metrics — predictions_total, latency histogram |
+| `/predict` POST | Real-time inference, batch would be a scheduled job |
+| `pytest --cov=app` | Coverage report → feeds into SonarQube Quality Gate |
+| `docker build` | Multi-stage Dockerfile: builder stage + minimal runtime stage |
 
 ---
 
@@ -227,3 +316,13 @@ Grafana visualizes the data. Azure Monitor handles node and cluster-level metric
 Liveness: is the app alive? Fail → K8s restarts the pod.
 Readiness: is the app ready to serve traffic? Fail → K8s removes it from the Service.
 We use /health for liveness and /ready (checks model is loaded) for readiness.
+
+**Q: What is MLflow used for here?**
+MLflow tracks every training run — parameters (n_estimators, max_depth), metrics (accuracy, f1),
+and artifacts (the model file). The model registry promotes versions: None → Staging → Production.
+In the CI/CD pipeline, we train, register, and deploy the Production version automatically.
+
+**Q: What is the difference between batch and real-time inference?**
+Real-time: this API — request comes in, prediction returned immediately, low latency.
+Batch: a scheduled job (CronJob in K8s) reads a CSV of inputs, runs predictions on all rows,
+writes output to storage. Used when you don't need instant results but have large volumes.
