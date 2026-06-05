@@ -1,0 +1,365 @@
+# ============================================================
+# azure-pipelines.yml
+#
+# FULL MLOps CI/CD Pipeline for AKS
+#
+# STAGES:
+#   1. test         → pytest + coverage
+#   2. code-scan    → SonarQube (code quality)
+#   3. build        → Docker build
+#   4. image-scan   → Trivy (Docker image vulnerability scan)
+#   5. push         → Push to Azure Container Registry
+#   6. deploy-dev   → Deploy to AKS dev namespace
+#   7. deploy-prod  → Deploy to AKS prod (manual approval required)
+#
+# WHY THESE STAGES IN THIS ORDER?
+#   Fail fast: tests and scans run BEFORE building the image.
+#   No point scanning an image that came from broken code.
+# ============================================================
+
+trigger:
+  branches:
+    include:
+      - main
+      - develop
+  paths:
+    exclude:
+      - "*.md"
+      - "docs/**"
+
+pr:
+  branches:
+    include:
+      - main
+
+variables:
+  # Azure Container Registry
+  ACR_NAME: "yourACRname"
+  ACR_LOGIN_SERVER: "$(ACR_NAME).azurecr.io"
+  IMAGE_NAME: "iris-api"
+  IMAGE_TAG: "$(Build.BuildId)"
+  FULL_IMAGE: "$(ACR_LOGIN_SERVER)/$(IMAGE_NAME):$(IMAGE_TAG)"
+  LATEST_IMAGE: "$(ACR_LOGIN_SERVER)/$(IMAGE_NAME):latest"
+
+  # AKS
+  AKS_RESOURCE_GROUP: "mlops-rg"
+  AKS_CLUSTER_NAME: "mlops-aks"
+
+  # SonarQube — set SONAR_TOKEN as a secret pipeline variable in ADO UI
+  SONAR_HOST_URL: "http://your-sonarqube-server:9000"
+
+  # Python
+  PYTHON_VERSION: "3.11"
+
+# ============================================================
+# STAGE 1: TEST
+# Run unit tests + generate coverage report
+# ============================================================
+stages:
+  - stage: Test
+    displayName: "Run tests"
+    jobs:
+      - job: UnitTests
+        displayName: "pytest + coverage"
+        pool:
+          vmImage: "ubuntu-latest"
+        steps:
+          - task: UsePythonVersion@0
+            inputs:
+              versionSpec: "$(PYTHON_VERSION)"
+            displayName: "Use Python $(PYTHON_VERSION)"
+
+          - script: |
+              python -m pip install --upgrade pip
+              pip install -r requirements.txt
+              pip install pytest-cov
+            displayName: "Install dependencies"
+
+          - script: |
+              pytest tests/ \
+                --cov=app \
+                --cov-report=xml:coverage.xml \
+                --cov-report=html:htmlcov \
+                --junitxml=test-results.xml \
+                -v
+            displayName: "Run pytest with coverage"
+
+          # Publish test results to ADO UI
+          - task: PublishTestResults@2
+            inputs:
+              testResultsFormat: "JUnit"
+              testResultsFiles: "test-results.xml"
+            displayName: "Publish test results"
+            condition: always()
+
+          # Publish coverage to ADO UI
+          - task: PublishCodeCoverageResults@2
+            inputs:
+              summaryFileLocation: "coverage.xml"
+            displayName: "Publish coverage"
+            condition: always()
+
+          # Save coverage.xml for SonarQube stage
+          - publish: coverage.xml
+            artifact: coverage
+            displayName: "Save coverage artifact"
+
+  # ============================================================
+  # STAGE 2: SONARQUBE CODE SCAN
+  # Runs AFTER tests so coverage.xml is available
+  # ============================================================
+  - stage: CodeScan
+    displayName: "SonarQube code scan"
+    dependsOn: Test
+    condition: succeeded()
+    jobs:
+      - job: SonarScan
+        displayName: "SonarQube analysis"
+        pool:
+          vmImage: "ubuntu-latest"
+        steps:
+          - download: current
+            artifact: coverage
+            displayName: "Download coverage artifact"
+
+          - task: SonarQubePrepare@6
+            inputs:
+              SonarQube: "SonarQube-ServiceConnection"   # Name in ADO service connections
+              scannerMode: "CLI"
+              configMode: "file"                          # Uses sonarqube/sonar-project.properties
+            displayName: "Prepare SonarQube analysis"
+
+          - script: |
+              cp $(Pipeline.Workspace)/coverage/coverage.xml .
+            displayName: "Copy coverage report"
+
+          - task: SonarQubeAnalyze@6
+            displayName: "Run SonarQube analysis"
+
+          - task: SonarQubePublish@6
+            inputs:
+              pollingTimeoutSec: "300"
+            displayName: "Publish Quality Gate result"
+
+          # FAIL the pipeline if Quality Gate is not passed
+          - script: |
+              STATUS=$(curl -s -u $(SONAR_TOKEN): \
+                "$(SONAR_HOST_URL)/api/qualitygates/project_status?projectKey=mlops-iris-api" \
+                | python3 -c "import sys,json; d=json.load(sys.stdin); print(d['projectStatus']['status'])")
+              echo "Quality Gate status: $STATUS"
+              if [ "$STATUS" != "OK" ]; then
+                echo "##[error] SonarQube Quality Gate FAILED"
+                exit 1
+              fi
+            displayName: "Check Quality Gate"
+
+  # ============================================================
+  # STAGE 3: BUILD DOCKER IMAGE
+  # Multi-stage build (see Dockerfile)
+  # ============================================================
+  - stage: Build
+    displayName: "Build Docker image"
+    dependsOn: CodeScan
+    condition: succeeded()
+    jobs:
+      - job: DockerBuild
+        displayName: "docker build"
+        pool:
+          vmImage: "ubuntu-latest"
+        steps:
+          - task: Docker@2
+            displayName: "Build image"
+            inputs:
+              command: build
+              dockerfile: "Dockerfile"
+              repository: "$(ACR_LOGIN_SERVER)/$(IMAGE_NAME)"
+              tags: |
+                $(IMAGE_TAG)
+                latest
+              arguments: "--no-cache"
+
+          # Save image as tar for Trivy scan in next stage
+          - script: |
+              docker save $(FULL_IMAGE) -o image.tar
+            displayName: "Save image to tar"
+
+          - publish: image.tar
+            artifact: docker-image
+            displayName: "Upload image tar"
+
+  # ============================================================
+  # STAGE 4: TRIVY IMAGE SCAN
+  # Scans Docker image for CVEs before pushing to registry
+  # WHY TRIVY?
+  #   - Open source, very fast
+  #   - Scans OS packages + Python packages inside the image
+  #   - Integrates easily with Azure DevOps
+  # ============================================================
+  - stage: ImageScan
+    displayName: "Trivy image scan"
+    dependsOn: Build
+    condition: succeeded()
+    jobs:
+      - job: TrivyScan
+        displayName: "Trivy vulnerability scan"
+        pool:
+          vmImage: "ubuntu-latest"
+        steps:
+          - download: current
+            artifact: docker-image
+            displayName: "Download image tar"
+
+          - script: |
+              # Install Trivy
+              curl -sfL https://raw.githubusercontent.com/aquasecurity/trivy/main/contrib/install.sh \
+                | sh -s -- -b /usr/local/bin v0.51.0
+            displayName: "Install Trivy"
+
+          - script: |
+              docker load -i $(Pipeline.Workspace)/docker-image/image.tar
+            displayName: "Load Docker image"
+
+          - script: |
+              # Scan image — fail on CRITICAL vulnerabilities
+              trivy image \
+                --exit-code 1 \
+                --severity CRITICAL \
+                --format table \
+                --output trivy-report.txt \
+                $(FULL_IMAGE)
+            displayName: "Scan for CRITICAL CVEs"
+            continueOnError: false
+
+          - script: |
+              # Also generate a full report (HIGH+CRITICAL) for review
+              trivy image \
+                --exit-code 0 \
+                --severity HIGH,CRITICAL \
+                --format json \
+                --output trivy-full-report.json \
+                $(FULL_IMAGE)
+            displayName: "Full scan report (HIGH+CRITICAL)"
+
+          - publish: trivy-report.txt
+            artifact: trivy-report
+            displayName: "Publish Trivy report"
+            condition: always()
+
+  # ============================================================
+  # STAGE 5: PUSH TO ACR
+  # Only runs after image scan passes
+  # ============================================================
+  - stage: Push
+    displayName: "Push to ACR"
+    dependsOn: ImageScan
+    condition: succeeded()
+    jobs:
+      - job: PushImage
+        displayName: "Push Docker image"
+        pool:
+          vmImage: "ubuntu-latest"
+        steps:
+          - download: current
+            artifact: docker-image
+
+          - script: docker load -i $(Pipeline.Workspace)/docker-image/image.tar
+            displayName: "Load image"
+
+          - task: Docker@2
+            displayName: "Push to ACR"
+            inputs:
+              command: push
+              containerRegistry: "ACR-ServiceConnection"   # Set in ADO service connections
+              repository: "$(IMAGE_NAME)"
+              tags: |
+                $(IMAGE_TAG)
+                latest
+
+  # ============================================================
+  # STAGE 6: DEPLOY TO AKS (dev)
+  # Runs on every push to main/develop
+  # ============================================================
+  - stage: DeployDev
+    displayName: "Deploy to AKS (dev)"
+    dependsOn: Push
+    condition: succeeded()
+    jobs:
+      - deployment: DeployDev
+        displayName: "Rolling deploy to dev"
+        environment: "aks-dev"          # ADO Environment — tracks deployment history
+        pool:
+          vmImage: "ubuntu-latest"
+        strategy:
+          # Rolling deploy — matches our K8s RollingUpdate strategy
+          rolling:
+            maxParallel: 1
+            deploy:
+              steps:
+                - task: KubernetesManifest@1
+                  displayName: "Create namespace"
+                  inputs:
+                    action: deploy
+                    kubernetesServiceConnection: "AKS-ServiceConnection"
+                    namespace: mlops-dev
+                    manifests: k8s/base/namespace.yaml
+
+                - task: KubernetesManifest@1
+                  displayName: "Deploy to AKS"
+                  inputs:
+                    action: deploy
+                    kubernetesServiceConnection: "AKS-ServiceConnection"
+                    namespace: mlops-dev
+                    manifests: k8s/base/deployment.yaml
+                    containers: "$(FULL_IMAGE)"    # ADO replaces image in manifest
+
+                - script: |
+                    # Wait for rollout to complete
+                    kubectl rollout status deployment/iris-api -n mlops-dev --timeout=5m
+                  displayName: "Wait for rollout"
+
+                - script: |
+                    # Smoke test: hit the health endpoint
+                    SVC_IP=$(kubectl get svc iris-api-svc -n mlops-dev \
+                      -o jsonpath='{.status.loadBalancer.ingress[0].ip}')
+                    curl -f http://$SVC_IP/health || exit 1
+                    echo "Smoke test passed"
+                  displayName: "Smoke test"
+
+  # ============================================================
+  # STAGE 7: DEPLOY TO PRODUCTION
+  # Requires manual approval in ADO Environment settings
+  # ============================================================
+  - stage: DeployProd
+    displayName: "Deploy to AKS (prod)"
+    dependsOn: DeployDev
+    condition: and(succeeded(), eq(variables['Build.SourceBranch'], 'refs/heads/main'))
+    jobs:
+      - deployment: DeployProd
+        displayName: "Deploy to production"
+        environment: "aks-prod"          # Set approval gate on this environment in ADO UI
+        pool:
+          vmImage: "ubuntu-latest"
+        strategy:
+          rolling:
+            maxParallel: 1
+            deploy:
+              steps:
+                - task: KubernetesManifest@1
+                  displayName: "Deploy to prod AKS"
+                  inputs:
+                    action: deploy
+                    kubernetesServiceConnection: "AKS-ServiceConnection-Prod"
+                    namespace: mlops
+                    manifests: k8s/base/deployment.yaml
+                    containers: "$(FULL_IMAGE)"
+
+                - script: |
+                    kubectl rollout status deployment/iris-api -n mlops --timeout=10m
+                  displayName: "Wait for prod rollout"
+
+                - script: |
+                    echo "##[section] Deployment complete"
+                    echo "Image: $(FULL_IMAGE)"
+                    echo "Build: $(Build.BuildId)"
+                    echo "Deployed by: $(Build.RequestedFor)"
+                  displayName: "Log deployment info"

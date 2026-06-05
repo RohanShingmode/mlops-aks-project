@@ -1,0 +1,186 @@
+# ============================================================
+# k8s/base/namespace.yaml
+# All resources live in this namespace
+# ============================================================
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: mlops
+  labels:
+    app: iris-api
+    env: production
+
+---
+# ============================================================
+# k8s/base/deployment.yaml
+# WHY AKS over VM or App Service?
+#
+#  VM:          You manage OS patches, scaling is manual,
+#               no self-healing, no rolling updates.
+#
+#  App Service: Good for web apps, but limited control over
+#               networking, no GPU support, harder to run
+#               sidecar containers (e.g. Prometheus exporter).
+#
+#  AKS:         Auto-scaling (HPA), self-healing, rolling
+#               deployments with zero downtime, sidecar support,
+#               resource limits for ML workloads, GPU node pools.
+#               Industry standard for MLOps.
+# ============================================================
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: iris-api
+  namespace: mlops
+  labels:
+    app: iris-api
+    version: "1.0"
+spec:
+  replicas: 2                          # Start with 2 — HPA will scale up/down
+  selector:
+    matchLabels:
+      app: iris-api
+
+  # ---- DEPLOYMENT STRATEGY: RollingUpdate ----
+  # WHY RollingUpdate?
+  #   - Zero downtime: new pods start BEFORE old ones stop
+  #   - maxSurge: allow 1 extra pod during update
+  #   - maxUnavailable: never take more than 1 pod offline at once
+  #
+  # Other strategies:
+  #   Recreate:       All pods killed then new ones start → downtime, simple
+  #   Blue/Green:     Two full environments, instant switch, 2x cost
+  #   Canary:         Small % of traffic to new version, needs Istio/NGINX
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0               # Never go below 2 healthy pods
+
+  template:
+    metadata:
+      labels:
+        app: iris-api
+        version: "1.0"
+      annotations:
+        prometheus.io/scrape: "true"   # Prometheus auto-discovery
+        prometheus.io/port: "8000"
+        prometheus.io/path: "/metrics"
+    spec:
+      # Security context — run as non-root
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        fsGroup: 1000
+
+      containers:
+        - name: iris-api
+          image: YOUR_ACR_NAME.azurecr.io/iris-api:latest   # Replaced by pipeline
+          imagePullPolicy: Always
+          ports:
+            - containerPort: 8000
+              name: http
+
+          # ---- Resource limits — critical for ML workloads ----
+          # Without limits, one runaway pod can starve others
+          resources:
+            requests:
+              cpu: "250m"             # 0.25 CPU cores guaranteed
+              memory: "256Mi"
+            limits:
+              cpu: "500m"             # Max 0.5 cores
+              memory: "512Mi"
+
+          # ---- Env vars from Kubernetes Secret ----
+          env:
+            - name: MLFLOW_TRACKING_URI
+              valueFrom:
+                secretKeyRef:
+                  name: mlops-secrets
+                  key: mlflow_tracking_uri
+            - name: APP_ENV
+              value: "production"
+
+          # ---- Health probes ----
+          # livenessProbe:  K8s restarts pod if this fails
+          # readinessProbe: K8s removes pod from Service if this fails
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: 8000
+            initialDelaySeconds: 10
+            periodSeconds: 15
+            failureThreshold: 3
+
+          readinessProbe:
+            httpGet:
+              path: /ready
+              port: 8000
+            initialDelaySeconds: 5
+            periodSeconds: 10
+            failureThreshold: 3
+
+      # Pull from ACR using managed identity (no credentials needed)
+      imagePullSecrets:
+        - name: acr-pull-secret
+
+---
+# ============================================================
+# Service — exposes Deployment internally
+# LoadBalancer type creates an Azure Load Balancer
+# ============================================================
+apiVersion: v1
+kind: Service
+metadata:
+  name: iris-api-svc
+  namespace: mlops
+  labels:
+    app: iris-api
+spec:
+  type: LoadBalancer               # Use ClusterIP + Ingress for production
+  selector:
+    app: iris-api
+  ports:
+    - port: 80
+      targetPort: 8000
+      protocol: TCP
+      name: http
+
+---
+# ============================================================
+# HPA — Horizontal Pod Autoscaler
+# Scales pods based on CPU usage automatically
+# ============================================================
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: iris-api-hpa
+  namespace: mlops
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: iris-api
+  minReplicas: 2
+  maxReplicas: 10
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: 70       # Scale up when CPU > 70%
+
+---
+# ============================================================
+# Secret — store sensitive config (base64 encoded values)
+# In real pipeline: use Azure Key Vault + CSI driver instead
+# ============================================================
+apiVersion: v1
+kind: Secret
+metadata:
+  name: mlops-secrets
+  namespace: mlops
+type: Opaque
+stringData:
+  mlflow_tracking_uri: "http://mlflow-service:5000"
